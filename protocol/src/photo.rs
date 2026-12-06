@@ -4,6 +4,10 @@ use std::{fs::{self, File, OpenOptions}, io::{ErrorKind, Read, Seek, Write}, pat
 
 pub const MAX_BYTES: usize = 20 * 1024 * 1024;
 const MAX_PIXELS: u64 = 80_000_000;
+/// Longest edge, in pixels, sent to a vision model.
+/// HEIC converters, in-process photo scaling, and PDF page rendering all read
+/// this value. Copying the number into a tool argument lets those paths drift.
+pub const MAX_EDGE: u32 = 2400;
 
 pub const ATTACHMENT_DIRECTORY: &str = "chat-images";
 

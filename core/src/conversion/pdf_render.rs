@@ -1,6 +1,7 @@
 //! Shared PDFium page rendering for vision parsing and local OCR.
 use anyhow::{ensure, Context, Result};
 use pdfium_render::prelude::*;
+use sag_protocol::photo;
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -40,7 +41,7 @@ pub(super) fn page_image(page: &PdfPage<'_>) -> Result<Vec<u8>> {
         width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0,
         "PDF 页面尺寸无效"
     );
-    let scale = (200.0 / 72.0_f32).min(2400.0 / width.max(height));
+    let scale = (200.0 / 72.0_f32).min((photo::MAX_EDGE as f32) / width.max(height));
     let bitmap = page
         .render_with_config(
             &PdfRenderConfig::new()

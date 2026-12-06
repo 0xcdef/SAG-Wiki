@@ -19,9 +19,6 @@ use super::pdf_render::{load_document, page_image};
 const PDF_PROMPT: &str = include_str!("../../../protocol/src/pdf-recognition-prompt.txt");
 const IMAGE_PROMPT: &str = include_str!("../../../protocol/src/image-recognition-prompt.txt");
 const MAX_IMAGE_BYTES: usize = photo::MAX_BYTES;
-/// Long edge sent to the model. Larger phone photos are downscaled to keep
-/// requests bounded without losing readable detail.
-const MAX_PHOTO_EDGE: u32 = 2400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -168,6 +165,26 @@ fn encode_photo(image: &image::DynamicImage, kind: Kind) -> Result<(Vec<u8>, &'s
     }
 }
 
+fn owned(value: impl AsRef<std::ffi::OsStr>) -> std::ffi::OsString {
+    value.as_ref().to_os_string()
+}
+
+/// External HEIC converters resize to `edge`. Callers pass `photo::MAX_EDGE`
+/// so a tool argument cannot keep its own copy of the pixel cap.
+pub(crate) fn heic_converter_args(edge: u32, input: &Path, output: &Path) -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
+    let edge = edge.to_string();
+    let limit = format!("{edge}x{edge}>");
+    let scale = format!("scale={edge}:{edge}:force_original_aspect_ratio=decrease");
+    vec![
+        ("sips", vec![owned("-s"), owned("format"), owned("jpeg"), owned("-Z"), owned(&edge), owned(input), owned("--out"), owned(output)]),
+        ("magick", vec![owned(input), owned("-auto-orient"), owned("-resize"), owned(&limit), owned("-quality"), owned("88"), owned(output)]),
+        ("convert", vec![owned(input), owned("-auto-orient"), owned("-resize"), owned(&limit), owned("-quality"), owned("88"), owned(output)]),
+        ("heif-convert", vec![owned("-q"), owned("88"), owned(input.to_str().unwrap_or_default()), owned(output.to_str().unwrap_or_default())]),
+        // ffmpeg demuxes HEIC through the MOV family and decodes HEVC on many builds.
+        ("ffmpeg", vec![owned("-y"), owned("-i"), owned(input), owned("-frames:v"), owned("1"), owned("-vf"), owned(&scale), owned("-q:v"), owned("2"), owned(output)]),
+    ]
+}
+
 fn platform_convert_heic(raw: &[u8], runtime: &RuntimeSettings, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
     use crate::{docling_budget, process_supervisor::{self, FailureKind, Limits}};
     let deadline = Instant::now().checked_add(Duration::from_secs(runtime.anydoc_timeout_secs))
@@ -177,71 +194,12 @@ fn platform_convert_heic(raw: &[u8], runtime: &RuntimeSettings, cancel: &dyn Fn(
     let input = directory.path().join("photo.heic");
     let output = directory.path().join("photo.jpg");
     fs::write(&input, raw).context("无法写入临时照片")?;
-    let mut commands: Vec<(&str, Vec<std::ffi::OsString>)> = Vec::new();
-    #[cfg(target_os = "macos")]
-    commands.push((
-        "sips",
-        ["-s", "format", "jpeg", "-Z", "2400"]
-            .into_iter()
-            .map(std::ffi::OsString::from)
-            .chain([input.clone().into_os_string(), "--out".into(), output.clone().into_os_string()])
-            .collect(),
-    ));
-    commands.push((
-        "magick",
-        [
-            input.as_os_str().to_owned(),
-            "-auto-orient".into(),
-            "-resize".into(),
-            "2400x2400>".into(),
-            "-quality".into(),
-            "88".into(),
-            output.as_os_str().to_owned(),
-        ]
-        .into_iter()
-        .collect(),
-    ));
-    #[cfg(not(windows))]
-    commands.push((
-        "convert",
-        [
-            input.as_os_str().to_owned(),
-            "-auto-orient".into(),
-            "-resize".into(),
-            "2400x2400>".into(),
-            "-quality".into(),
-            "88".into(),
-            output.as_os_str().to_owned(),
-        ]
-        .into_iter()
-        .collect(),
-    ));
-    commands.push((
-        "heif-convert",
-        ["-q", "88", input.to_str().unwrap_or_default(), output.to_str().unwrap_or_default()]
-            .into_iter()
-            .map(std::ffi::OsString::from)
-            .collect(),
-    ));
-    // ffmpeg demuxes HEIC through the MOV family and decodes HEVC on many builds.
-    commands.push((
-        "ffmpeg",
-        [
-            "-y".into(),
-            "-i".into(),
-            input.as_os_str().to_owned(),
-            "-frames:v".into(),
-            "1".into(),
-            "-vf".into(),
-            "scale=2400:2400:force_original_aspect_ratio=decrease".into(),
-            "-q:v".into(),
-            "2".into(),
-            output.as_os_str().to_owned(),
-        ]
-        .into_iter()
-        .collect(),
-    ));
+    let commands = heic_converter_args(photo::MAX_EDGE, &input, &output);
     for (program, args) in commands {
+        // sips is the macOS converter. ImageMagick's `convert` name is not used on Windows.
+        if (program == "sips" && !cfg!(target_os = "macos")) || (program == "convert" && cfg!(windows)) {
+            continue;
+        }
         let limits = Limits { timeout: deadline.saturating_duration_since(Instant::now()), memory_bytes: Some(permit.bytes) };
         let mut command = std::process::Command::new(program);
         command.args(args);
@@ -281,14 +239,14 @@ fn prepare_photo(raw: &[u8], kind: Kind, runtime: &RuntimeSettings, cancel: &dyn
         return prepare_photo(&converted, converted_kind, runtime, cancel);
     }
     let (width, height) = photo_dimensions(raw)?;
-    if matches!(kind, Kind::Png | Kind::Jpeg) && width.max(height) <= MAX_PHOTO_EDGE {
+    if matches!(kind, Kind::Png | Kind::Jpeg) && width.max(height) <= photo::MAX_EDGE {
         return Ok((raw.to_vec(), kind.mime()));
     }
     let image = decode_photo(raw, kind)?;
-    let image = if width.max(height) > MAX_PHOTO_EDGE {
+    let image = if width.max(height) > photo::MAX_EDGE {
         image.resize(
-            MAX_PHOTO_EDGE,
-            MAX_PHOTO_EDGE,
+            photo::MAX_EDGE,
+            photo::MAX_EDGE,
             image::imageops::FilterType::Lanczos3,
         )
     } else {
@@ -531,5 +489,68 @@ mod tests {
         assert_eq!(mime, "image/png");
         assert_eq!(width.max(height), 1600);
         assert!(bytes.len() < 8 * 1024 * 1024);
+    }
+
+    fn copied_photo_edge_literals(source: &str, edge: u32) -> Vec<String> {
+        let needle = edge.to_string();
+        source.lines().enumerate().filter_map(|(index, line)| {
+            if !line.contains(&needle) || line.contains("const MAX_EDGE") {
+                return None;
+            }
+            Some(format!("{}: {}", index + 1, line.trim()))
+        }).collect()
+    }
+
+    #[test]
+    fn copied_heic_and_pdf_edge_literals_are_rejected() {
+        // These are the tool arguments and the PDF scale that copied the long
+        // edge instead of reading photo::MAX_EDGE.
+        let historical = include_str!("photo_edge_history.txt");
+        let old_edge: u32 = historical
+            .split(|character: char| !character.is_ascii_digit())
+            .find(|part| !part.is_empty())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hits = copied_photo_edge_literals(historical, old_edge);
+        assert!(
+            hits.len() >= 4,
+            "the check must flag every copied photo long edge from the old HEIC and PDF paths, not only a comment. Hits: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn converters_and_guides_share_one_photo_edge() {
+        let edge = photo::MAX_EDGE;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut copied = Vec::new();
+        for path in ["core/src/conversion/vision.rs", "core/src/conversion/pdf_render.rs"] {
+            let source = std::fs::read_to_string(root.join(path)).unwrap();
+            for hit in copied_photo_edge_literals(&source, edge) {
+                copied.push(format!("{path}:{hit}"));
+            }
+        }
+        assert!(
+            copied.is_empty(),
+            "Use sag_protocol::photo::MAX_EDGE instead of copying the photo long edge into a tool argument or scale:\n{}",
+            copied.join("\n")
+        );
+        for path in ["docs-site/content/docs/folders.mdx", "docs-site/content/docs/folders.en.mdx"] {
+            let source = std::fs::read_to_string(root.join(path)).unwrap();
+            assert!(
+                source.contains(&edge.to_string()),
+                "{path} must state the shared photo long edge photo::MAX_EDGE ({edge}). Update the Chinese and English folder guides together."
+            );
+        }
+        let rendered = heic_converter_args(edge, Path::new("in.heic"), Path::new("out.jpg"))
+            .into_iter()
+            .map(|(name, args)| format!("{name}:{}", args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(",")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let edge = edge.to_string();
+        assert!(rendered.contains(&format!("sips:-s,format,jpeg,-Z,{edge},")));
+        assert!(rendered.contains(&format!("magick:in.heic,-auto-orient,-resize,{edge}x{edge}>,-quality,88,out.jpg")));
+        assert!(rendered.contains(&format!("convert:in.heic,-auto-orient,-resize,{edge}x{edge}>,-quality,88,out.jpg")));
+        assert!(rendered.contains(&format!("ffmpeg:-y,-i,in.heic,-frames:v,1,-vf,scale={edge}:{edge}:force_original_aspect_ratio=decrease,-q:v,2,out.jpg")));
     }
 }

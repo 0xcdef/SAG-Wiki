@@ -1,0 +1,4 @@
+["-s", "format", "jpeg", "-Z", "2400"]
+"2400x2400>".into(),
+"scale=2400:2400:force_original_aspect_ratio=decrease".into(),
+let scale = (200.0 / 72.0_f32).min(2400.0 / width.max(height));

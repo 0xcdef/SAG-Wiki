@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## 0.4.9
+
+- 照片、HEIC 和 PDF 页面在识别前共用同一个长边上限，外部转换命令不再单独写死像素值。
+
+### English
+
+- Photos, HEIC files, and PDF pages share one long-edge cap before recognition, and external converters no longer keep a separate pixel value.
+
 ## 0.4.8
 
 - **MCP 知识库接入**：MCP 客户端会收到只读使用说明；`folders` 支持 `limit` / `offset` 分页，大型目录不再一次返回全部子文件夹。
